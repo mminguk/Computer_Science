@@ -92,4 +92,49 @@ SELECT RELEASE_ALL_LOCKS(); // mylock_1과 mylock_2를 동시에 모두 해제
 RENAME TABLE rank TO rank_backup, rank_new TO rank;
 ```
 
-다음과 같이 하나의 RENAME TABLE 명령문에 두 개의 RENAME 작업으로 한꺼번에 실행하면 실제 애플리케이션에서는 “Table not found rank”와 같은 상황을 발생시키지 않고 적용하는 것이 가능하다.
+다음과 같이 하나의 RENAME TABLE 명령문에 두 개의 RENAME 작업으로 한꺼번에 실행하면 실제 애플리케이션에서는 “Table not found rank”와 같은 상황을 발생시키지 않고 적용하는 것이 가능하다. 
+만약 이러한 작업을 2개로 나눠서 실행하면 아주 짧은 시간동안 rank 테이블이 존재하지 않는 순간이 생기며 "Table not found rank" 오류를 발생시킨다.
+
+때로는 메타데이터 잠금과 InnoDB의 트랜잭션을 동시에 사용해야 하는 경우도 있다. 예를 들어 다음과 같이 INSERT만 실행되는 로그 테이블을 가정하자.
+```sql
+CREATE TABLE access_log (
+    id BIGINT NOT NULL AUTO_INCREMENT,
+    client_ip INT UNSIGNED,
+    access_dttm TIMESTAMP,
+    ...,
+    PRIMARY KEY(id)
+);
+```
+
+그런데 어느 날 이 테이블의 구조를 변경해야 할 요건이 발생했다. 이럴때는 새로운 구조의 테이블을 생성하고 먼저 최근의 데이터까지는 프라이머리 키인 id값을 범위별로 나눠서 여러 개의 스레드로 빠르게 복사한다.
+```sql
+CREATE TABLE access_log_new (
+    id BIGINT NOT NULL AUTO_INCREMENT,
+    client_ip INT UNSIGNED,
+    access_dttm TIMESTAMP,
+    ...
+    PRIMARY KEY (id)
+) KEY_BLOCK_SIZE=4;
+
+INSERT INTO access_log_new SELECT * FROM access_log WHEHE id>=0 AND id<10000;
+INSERT INTO access_log_new SELECT * FROM access_log WHEHE id>=10000 AND id<20000;
+INSERT INTO access_log_new SELECT * FROM access_log WHEHE id>=20000 AND id<30000;
+INSERT INTO access_log_new SELECT * FROM access_log WHEHE id>=30000 AND id<40000;
+```
+
+나머지 데이터는 트랜잭션과 테이블 잠금, RENAME TABLE 명령으로 응용 프로그램 중단 없이 실행할 수 있다.
+이때 남은 데이터를 복사하는 시간 동안은 테이블의 잠금으로 인해 INSERT를 할 수 없게 된다. 아주 최근 데이터까지 복사하는 것이 좋다.
+```sql
+    SET autocommit=0;
+
+    LOCK TABLES access_log WRITE, access_log_new WRITE;
+
+    SELECT MAX(id) as @MAX_ID FROM access_log_new;
+    INSERT INTO access_log_new SELECT * FROM access_log WHERE px>@MAX_ID;
+    COMMIT;
+
+    RENAME TABLE aceesee_log TO access_log_old, access_log_new TO access_log;
+    UNLOCK TABLES;
+
+    DROP TABLE access_log_old;
+```
